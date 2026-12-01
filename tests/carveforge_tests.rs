@@ -188,6 +188,49 @@ fn test_filleted_pocket_full_coverage_and_25d_carve_ramping() {
         (z_max - z_min) > 0.5,
         "Expected 2.5D Carve to vary Z across a V-shaped profile, got Z range [{z_min:.2}, {z_max:.2}]"
     );
+
+    // 4. 2.5D Carve hole exclusion (like the inner counter of 'e' or 'o'):
+    // Outer 40x40 square at (100,100) with a 20x20 inner hole at (100,100) -> no cut move may enter the inner hole!
+    let mut st_hole = create_demo_project();
+    st_hole.shapes.clear();
+    st_hole.toolpaths.clear();
+    st_hole.shapes.push(carveforge::models::Shape {
+        id: "outer_o".into(),
+        name: "Outer O".into(),
+        kind: "rect".into(),
+        x: 100.0,
+        y: 100.0,
+        width: 40.0,
+        height: 40.0,
+        closed: true,
+        ..Default::default()
+    });
+    st_hole.shapes.push(carveforge::models::Shape {
+        id: "inner_o".into(),
+        name: "Inner O Hole".into(),
+        kind: "rect".into(),
+        x: 100.0,
+        y: 100.0,
+        width: 20.0,
+        height: 20.0,
+        closed: true,
+        ..Default::default()
+    });
+    let mut tp_o = Toolpath {
+        id: "tp_o".into(),
+        name: "2.5D Carve O".into(),
+        kind: "carve25d".into(),
+        tool_id: "tool_v60".into(),
+        shape_ids: vec!["outer_o".into(), "inner_o".into()],
+        cut_depth_mm: 4.0,
+        ..Toolpath::default()
+    };
+    calculate_toolpath(&mut tp_o, &st_hole);
+    assert!(!tp_o.moves.is_empty());
+    let intruded = tp_o.moves.iter().any(|m| {
+        !m.rapid && m.z1 < -0.05 && (m.x1 - 100.0).abs() < 9.2 && (m.y1 - 100.0).abs() < 9.2
+    });
+    assert!(!intruded, "2.5D Carve erroneously cut inside the inner hole of the letter!");
 }
 
 #[test]

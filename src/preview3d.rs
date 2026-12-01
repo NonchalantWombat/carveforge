@@ -26,6 +26,7 @@ pub struct Preview3DState {
     pub distance: f32,
     pub pan: [f32; 2],
     pub sim_progress: f32,
+    pub sim_speed: f32,
     pub sim_mode: SimMode,
     pub show_toolpaths: bool,
     pub playing: bool,
@@ -44,6 +45,7 @@ impl Default for Preview3DState {
             distance: 420.0,
             pan: [0.0, 0.0],
             sim_progress: 1.0,
+            sim_speed: 1.0,
             sim_mode: SimMode::ZMap3Axis,
             show_toolpaths: true,
             playing: false,
@@ -73,18 +75,29 @@ struct GlResources {
     zmap_prog: glow::Program,
     mesh_prog: glow::Program,
     line_prog: glow::Program,
+    bit_prog: glow::Program,
     vao_quad: glow::VertexArray,
-    vbo_quad: glow::Buffer,
+    _vbo_quad: glow::Buffer,
     vao_mesh: glow::VertexArray,
     vbo_mesh: glow::Buffer,
     mesh_vert_count: i32,
     vao_lines: glow::VertexArray,
     vbo_lines: glow::Buffer,
     line_vert_count: i32,
+    vao_bit: glow::VertexArray,
+    vbo_bit: glow::Buffer,
     tex_zmap: glow::Texture,
     tex_mat: glow::Texture,
     zmap_nx: i32,
     zmap_ny: i32,
+    uploaded_gen: u64,
+}
+
+#[derive(Default)]
+struct CachedGpuData {
+    zmap: Option<(usize, usize, Vec<f32>)>,
+    sdf: Option<Vec<f32>>,
+    lines: Vec<f32>, // [x, y, z, r, g, b]
 }
 
 #[derive(Clone)]
@@ -101,27 +114,23 @@ struct RenderPayload {
     show_toolpaths: bool,
     material: String,
     active_tip: Option<SpindleTip>,
-    // Updated lazily when dirty
-    zmap_data: Option<(usize, usize, Vec<f32>)>,
+    data_gen: u64,
+    gpu_data: Arc<CachedGpuData>,
     mat_tex_data: Option<(usize, Vec<u8>)>,
-    sdf_mesh_data: Option<Vec<f32>>,
-    line_verts: Option<Vec<f32>>, // [x, y, z, r, g, b]
 }
 
 pub struct Preview3DRenderer {
     gl_res: Arc<Mutex<Option<GlResources>>>,
-    cached_zmap: Option<(usize, usize, Vec<f32>)>,
-    cached_sdf: Option<Vec<f32>>,
-    cached_lines: Vec<f32>,
+    data_gen: u64,
+    cached_gpu: Arc<CachedGpuData>,
 }
 
 impl Default for Preview3DRenderer {
     fn default() -> Self {
         Self {
             gl_res: Arc::new(Mutex::new(None)),
-            cached_zmap: None,
-            cached_sdf: None,
-            cached_lines: Vec::new(),
+            data_gen: 0,
+            cached_gpu: Arc::new(CachedGpuData::default()),
         }
     }
 }
@@ -137,20 +146,20 @@ impl Preview3DRenderer {
         let h = state.job.height_mm.max(10.0) as f32;
         let t = state.job.thickness_mm.max(2.0) as f32;
 
-        match pstate.sim_mode {
+        let (zmap_opt, sdf_opt) = match pstate.sim_mode {
             SimMode::ZMap3Axis => {
-                let nx = 1024usize;
-                let ny = ((nx as f32 * (h / w)).round() as usize).clamp(320, 1024);
+                // Use 512 during live playback for silky frame rates, full 1024 when paused/static
+                let nx = if pstate.playing { 512usize } else { 1024usize };
+                let ny = ((nx as f32 * (h / w)).round() as usize).clamp(240, nx);
                 let zmap = build_zmap_rgba32f(w, h, t, &segs, nx, ny);
-                self.cached_zmap = Some((nx, ny, zmap));
-                self.cached_sdf = None;
+                (Some((nx, ny, zmap)), None)
             }
             SimMode::SdfUndercut => {
                 let sdf = build_sdf_from_state(state, pstate.sim_progress);
                 let mesh = sdf.extract_mesh(44, 32, 16);
-                self.cached_sdf = Some(mesh);
+                (None, Some(mesh))
             }
-        }
+        };
 
         // Build 3D toolpath line vertices [x, y, z, r, g, b]
         let mut lines = Vec::new();
@@ -174,7 +183,12 @@ impl Preview3DRenderer {
                 ]);
             }
         }
-        self.cached_lines = lines;
+        self.data_gen = self.data_gen.wrapping_add(1).max(1);
+        self.cached_gpu = Arc::new(CachedGpuData {
+            zmap: zmap_opt,
+            sdf: sdf_opt,
+            lines,
+        });
         pstate.dirty = false;
     }
 
@@ -215,14 +229,8 @@ impl Preview3DRenderer {
             need_mat_upload = true;
         }
 
-        let mut upload_zmap = None;
-        let mut upload_sdf = None;
-        let mut upload_lines = None;
-        if pstate.dirty {
+        if pstate.dirty || self.data_gen == 0 {
             self.rebuild_cpu_data(state, pstate);
-            upload_zmap = self.cached_zmap.clone();
-            upload_sdf = self.cached_sdf.clone();
-            upload_lines = Some(self.cached_lines.clone());
         }
 
         let mat_tex_data = if need_mat_upload {
@@ -244,10 +252,9 @@ impl Preview3DRenderer {
             show_toolpaths: pstate.show_toolpaths,
             material: state.job.material.clone(),
             active_tip: pstate.active_tip,
-            zmap_data: upload_zmap,
+            data_gen: self.data_gen,
+            gpu_data: Arc::clone(&self.cached_gpu),
             mat_tex_data,
-            sdf_mesh_data: upload_sdf,
-            line_verts: upload_lines,
         };
 
         let gl_res = Arc::clone(&self.gl_res);
@@ -507,6 +514,130 @@ void main() {
 }
 "#;
 
+const BIT_VS: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_norm;
+layout(location = 2) in vec3 a_col;
+uniform mat4 u_mvp;
+out vec3 v_norm;
+out vec3 v_col;
+void main() {
+    v_norm = a_norm;
+    v_col = a_col;
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+}
+"#;
+
+const BIT_FS: &str = r#"#version 330 core
+in vec3 v_norm;
+in vec3 v_col;
+out vec4 frag_color;
+void main() {
+    vec3 n = normalize(v_norm);
+    vec3 l1 = normalize(vec3(0.55, -0.45, 0.72));
+    vec3 l2 = normalize(vec3(-0.6, 0.5, 0.5));
+    float diff = max(dot(n, l1), 0.0) * 0.75 + max(dot(n, l2), 0.0) * 0.25;
+    vec3 h = normalize(l1 + vec3(0.0, -0.4, 0.9));
+    float spec = pow(max(dot(n, h), 0.0), 36.0) * 0.55;
+    frag_color = vec4(v_col * (0.28 + diff) + vec3(spec), 1.0);
+}
+"#;
+
+/// Build a 3D metallic cutter bit + collet cylinder mesh centered at `(tip.x, tip.y, tip.z)`.
+/// Interleaved layout: [x, y, z, nx, ny, nz, r, g, b] (9 floats per vertex).
+fn build_tool_bit_mesh(tip: SpindleTip) -> Vec<f32> {
+    let mut out = Vec::with_capacity(24 * 36 * 9);
+    let r_bit = tip.radius_mm.max(0.8);
+    let r_collet = (r_bit * 1.85).clamp(4.5, 14.0);
+    let segs = 24usize;
+
+    let push_tri = |buf: &mut Vec<f32>, a: [f32; 3], b: [f32; 3], c: [f32; 3], col: [f32; 3]| {
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = normalize3(cross3(e1, e2));
+        for p in [a, b, c] {
+            buf.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], col[0], col[1], col[2]]);
+        }
+    };
+
+    let push_frustum = |buf: &mut Vec<f32>, z0: f32, r0: f32, z1: f32, r1: f32, col: [f32; 3]| {
+        for i in 0..segs {
+            let a0 = std::f32::consts::TAU * (i as f32 / segs as f32);
+            let a1 = std::f32::consts::TAU * ((i + 1) as f32 / segs as f32);
+            let (c0, s0) = (a0.cos(), a0.sin());
+            let (c1, s1) = (a1.cos(), a1.sin());
+            let p00 = [tip.x + r0 * c0, tip.y + r0 * s0, z0];
+            let p10 = [tip.x + r0 * c1, tip.y + r0 * s1, z0];
+            let p01 = [tip.x + r1 * c0, tip.y + r1 * s0, z1];
+            let p11 = [tip.x + r1 * c1, tip.y + r1 * s1, z1];
+            if r0 > 1e-4 {
+                push_tri(buf, p00, p10, p11, col);
+            }
+            if r1 > 1e-4 {
+                push_tri(buf, p00, p11, p01, col);
+            }
+        }
+    };
+
+    let push_cap = |buf: &mut Vec<f32>, z: f32, r: f32, top: bool, col: [f32; 3]| {
+        let center = [tip.x, tip.y, z];
+        for i in 0..segs {
+            let a0 = std::f32::consts::TAU * (i as f32 / segs as f32);
+            let a1 = std::f32::consts::TAU * ((i + 1) as f32 / segs as f32);
+            let p0 = [tip.x + r * a0.cos(), tip.y + r * a0.sin(), z];
+            let p1 = [tip.x + r * a1.cos(), tip.y + r * a1.sin(), z];
+            if top {
+                push_tri(buf, center, p0, p1, col);
+            } else {
+                push_tri(buf, center, p1, p0, col);
+            }
+        }
+    };
+
+    let carbide_gold = [0.92, 0.76, 0.34]; // Bright TiN-coated carbide bit
+    let steel_shank = [0.76, 0.80, 0.86];  // Polished steel shank
+    let collet_dark = [0.24, 0.27, 0.33];  // Dark spindle collet nut
+
+    let z_tip = tip.z;
+    let z_flute_top = match tip.kind_code {
+        3 | 4 => {
+            // V-bit tapered cone tip
+            let cone_h = (r_bit / tip.half_angle_rad.tan().max(0.15)).clamp(1.5, 16.0);
+            push_frustum(&mut out, z_tip, 0.05, z_tip + cone_h, r_bit, carbide_gold);
+            z_tip + cone_h
+        }
+        2 => {
+            // Ball-nose hemisphere tip (4 rings)
+            let rings = 4usize;
+            for k in 0..rings {
+                let t0 = (k as f32 / rings as f32) * std::f32::consts::FRAC_PI_2;
+                let t1 = ((k + 1) as f32 / rings as f32) * std::f32::consts::FRAC_PI_2;
+                let za = z_tip + r_bit * (1.0 - t0.cos());
+                let zb = z_tip + r_bit * (1.0 - t1.cos());
+                let ra = (r_bit * t0.sin()).max(0.05);
+                let rb = r_bit * t1.sin();
+                push_frustum(&mut out, za, ra, zb, rb, carbide_gold);
+            }
+            z_tip + r_bit
+        }
+        _ => {
+            // Flat end mill / drill cylinder
+            push_cap(&mut out, z_tip, r_bit, false, carbide_gold);
+            push_frustum(&mut out, z_tip, r_bit, z_tip + 14.0, r_bit, carbide_gold);
+            z_tip + 14.0
+        }
+    };
+
+    // Cylindrical tool shank + collet holder
+    let z_shank_top = z_flute_top + 16.0;
+    push_frustum(&mut out, z_flute_top, r_bit, z_shank_top, r_bit, steel_shank);
+    push_cap(&mut out, z_shank_top, r_collet, false, collet_dark);
+    push_frustum(&mut out, z_shank_top, r_collet, z_shank_top + 14.0, r_collet, collet_dark);
+    push_cap(&mut out, z_shank_top + 14.0, r_collet, true, collet_dark);
+
+    out
+}
+
 unsafe fn compile_program(gl: &glow::Context, vs_src: &str, fs_src: &str) -> Result<glow::Program, String> {
     let prog = gl.create_program()?;
     let vs = gl.create_shader(glow::VERTEX_SHADER)?;
@@ -538,6 +669,7 @@ unsafe fn init_gl_resources(gl: &glow::Context, material: &str) -> Result<GlReso
     let zmap_prog = compile_program(gl, ZMAP_VS, ZMAP_FS)?;
     let mesh_prog = compile_program(gl, MESH_VS, MESH_FS)?;
     let line_prog = compile_program(gl, LINE_VS, LINE_FS)?;
+    let bit_prog = compile_program(gl, BIT_VS, BIT_FS)?;
 
     // Fullscreen quad for Z-map raymarching
     let quad_verts: [f32; 12] = [
@@ -574,6 +706,18 @@ unsafe fn init_gl_resources(gl: &glow::Context, material: &str) -> Result<GlReso
     gl.enable_vertex_attrib_array(1);
     gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
 
+    // Moving 3D tool bit cylinder VAO/VBO ([x, y, z, nx, ny, nz, r, g, b], stride = 36)
+    let vao_bit = gl.create_vertex_array()?;
+    let vbo_bit = gl.create_buffer()?;
+    gl.bind_vertex_array(Some(vao_bit));
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo_bit));
+    gl.enable_vertex_attrib_array(0);
+    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 36, 0);
+    gl.enable_vertex_attrib_array(1);
+    gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 36, 12);
+    gl.enable_vertex_attrib_array(2);
+    gl.vertex_attrib_pointer_f32(2, 3, glow::FLOAT, false, 36, 24);
+
     gl.bind_vertex_array(None);
 
     // Z-map texture
@@ -600,18 +744,22 @@ unsafe fn init_gl_resources(gl: &glow::Context, material: &str) -> Result<GlReso
         zmap_prog,
         mesh_prog,
         line_prog,
+        bit_prog,
         vao_quad,
-        vbo_quad,
+        _vbo_quad: vbo_quad,
         vao_mesh,
         vbo_mesh,
         mesh_vert_count: 0,
         vao_lines,
         vbo_lines,
         line_vert_count: 0,
+        vao_bit,
+        vbo_bit,
         tex_zmap,
         tex_mat,
         zmap_nx: 1,
         zmap_ny: 1,
+        uploaded_gen: 0,
     })
 }
 
@@ -676,21 +824,32 @@ unsafe fn render_gl(
     p: &RenderPayload,
     info: &egui::PaintCallbackInfo,
 ) {
-    if let Some((nx, ny, ref zdata)) = p.zmap_data {
-        gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_zmap));
-        gl.tex_image_2d(
-            glow::TEXTURE_2D,
-            0,
-            glow::RGBA32F as i32,
-            nx as i32,
-            ny as i32,
-            0,
-            glow::RGBA,
-            glow::FLOAT,
-            Some(as_u8_slice(zdata)),
-        );
-        res.zmap_nx = nx as i32;
-        res.zmap_ny = ny as i32;
+    if res.uploaded_gen != p.data_gen {
+        if let Some((nx, ny, ref zdata)) = p.gpu_data.zmap {
+            gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_zmap));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA32F as i32,
+                nx as i32,
+                ny as i32,
+                0,
+                glow::RGBA,
+                glow::FLOAT,
+                Some(as_u8_slice(zdata)),
+            );
+            res.zmap_nx = nx as i32;
+            res.zmap_ny = ny as i32;
+        }
+        if let Some(ref mesh) = p.gpu_data.sdf {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(res.vbo_mesh));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_u8_slice(mesh), glow::DYNAMIC_DRAW);
+            res.mesh_vert_count = (mesh.len() / 7) as i32;
+        }
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(res.vbo_lines));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_u8_slice(&p.gpu_data.lines), glow::DYNAMIC_DRAW);
+        res.line_vert_count = (p.gpu_data.lines.len() / 6) as i32;
+        res.uploaded_gen = p.data_gen;
     }
     if let Some((sz, ref mdata)) = p.mat_tex_data {
         gl.bind_texture(glow::TEXTURE_2D, Some(res.tex_mat));
@@ -705,16 +864,6 @@ unsafe fn render_gl(
             glow::UNSIGNED_BYTE,
             Some(mdata),
         );
-    }
-    if let Some(ref mesh) = p.sdf_mesh_data {
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(res.vbo_mesh));
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_u8_slice(mesh), glow::DYNAMIC_DRAW);
-        res.mesh_vert_count = (mesh.len() / 7) as i32;
-    }
-    if let Some(ref lines) = p.line_verts {
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(res.vbo_lines));
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_u8_slice(lines), glow::DYNAMIC_DRAW);
-        res.line_vert_count = (lines.len() / 6) as i32;
     }
 
     let yaw = p.yaw_deg.to_radians();
@@ -816,6 +965,24 @@ unsafe fn render_gl(
         }
         gl.bind_vertex_array(Some(res.vao_lines));
         gl.draw_arrays(glow::LINES, 0, res.line_vert_count);
+    }
+
+    // Render 3D cutting bit cylinder + collet at the active simulation tip
+    if let Some(tip) = p.active_tip {
+        let bit_verts = build_tool_bit_mesh(tip);
+        let vcount = (bit_verts.len() / 9) as i32;
+        if vcount > 0 {
+            gl.clear(glow::DEPTH_BUFFER_BIT);
+            gl.enable(glow::DEPTH_TEST);
+            gl.use_program(Some(res.bit_prog));
+            if let Some(loc) = gl.get_uniform_location(res.bit_prog, "u_mvp") {
+                gl.uniform_matrix_4_f32_slice(Some(&loc), false, &mvp);
+            }
+            gl.bind_vertex_array(Some(res.vao_bit));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(res.vbo_bit));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_u8_slice(&bit_verts), glow::DYNAMIC_DRAW);
+            gl.draw_arrays(glow::TRIANGLES, 0, vcount);
+        }
     }
 
     gl.active_texture(glow::TEXTURE0);

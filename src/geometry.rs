@@ -129,10 +129,22 @@ struct PolySDF2D {
 
 impl PolySDF2D {
     fn build(poly: &[Pt], target_cell_mm: f64) -> Option<Self> {
-        let ccw = ensure_ccw(poly);
+        Self::build_with_holes(poly, &[], target_cell_mm)
+    }
+
+    /// Build an exact 2D Signed Distance Field for an outer boundary polygon with optional inner hole polygons.
+    /// Positive inside `(outer \ union(holes))`, negative outside `outer` OR inside any hole.
+    fn build_with_holes(outer: &[Pt], holes: &[Vec<Pt>], target_cell_mm: f64) -> Option<Self> {
+        let ccw = ensure_ccw(outer);
         if ccw.len() < 3 {
             return None;
         }
+        let clean_holes: Vec<Vec<Pt>> = holes
+            .iter()
+            .map(|h| ensure_ccw(h))
+            .filter(|h| h.len() >= 3)
+            .collect();
+
         let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
         let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
         for &(x, y) in &ccw {
@@ -147,7 +159,7 @@ impl PolySDF2D {
             return None;
         }
 
-        let cell = target_cell_mm.max(w.max(h) / 180.0).clamp(0.15, 1.5);
+        let cell = target_cell_mm.max(w.max(h) / 180.0).clamp(0.12, 1.5);
         let pad = cell * 2.0;
         let x0 = min_x - pad;
         let y0 = min_y - pad;
@@ -164,8 +176,13 @@ impl PolySDF2D {
                 let iy = idx / nx;
                 let ix = idx % nx;
                 let p = (x0 + ix as f64 * dx, y0 + iy as f64 * dy);
-                let d = point_to_polygon_dist(p, &ccw);
-                if point_in_polygon(p, &ccw) {
+                let mut d = point_to_polygon_dist(p, &ccw);
+                for hole in &clean_holes {
+                    d = d.min(point_to_polygon_dist(p, hole));
+                }
+                let inside_outer = point_in_polygon(p, &ccw);
+                let inside_hole = inside_outer && clean_holes.iter().any(|hole| point_in_polygon(p, hole));
+                if inside_outer && !inside_hole {
                     d
                 } else {
                     -d
@@ -1134,9 +1151,67 @@ fn trace_polyline_3d(
     push_rapid(moves, end, (end.0, end.1, safe_z), &tp.id, job.rapid_rate_mm_min, &tool.id);
 }
 
-/// True 2.5D Carve (V-shaped variable-depth profile):
-/// Uses the exact interior distance field `D(x, y)` so outer passes stay shallow and inner passes
-/// plus the medial-axis center spine smoothly ramp down to `z = -start_depth - min(D / tan(theta), max_depth)`.
+/// Group closed polygons into `(outer, holes)` pairs using the even-odd containment rule.
+/// Inner counters of letters like 'e', 'a', 'o', 'g', 'R', 'P', 'B' are automatically identified as holes
+/// and excluded from carving so only the solid letter stroke is carved.
+fn group_polygons_with_holes(polys: &[Vec<Pt>]) -> Vec<(Vec<Pt>, Vec<Vec<Pt>>)> {
+    let cleaned: Vec<(Vec<Pt>, f64, Pt)> = polys
+        .iter()
+        .filter_map(|p| {
+            let ccw = ensure_ccw(p);
+            if ccw.len() < 3 {
+                return None;
+            }
+            let area = signed_area(&ccw).abs();
+            if area < 1e-4 {
+                return None;
+            }
+            // Use first vertex (nudged slightly inward or just vertex 0) as containment test point
+            let sample = ccw[0];
+            Some((ccw, area, sample))
+        })
+        .collect();
+
+    let n = cleaned.len();
+    let mut parents: Vec<Option<usize>> = vec![None; n];
+    let mut depths: Vec<usize> = vec![0; n];
+
+    for i in 0..n {
+        let mut containers: Vec<(usize, f64)> = Vec::new();
+        for j in 0..n {
+            if i == j || cleaned[j].1 <= cleaned[i].1 {
+                continue;
+            }
+            if point_in_polygon(cleaned[i].2, &cleaned[j].0) {
+                containers.push((j, cleaned[j].1));
+            }
+        }
+        depths[i] = containers.len();
+        // Immediate parent is the smallest-area containing polygon
+        if let Some(&(p_idx, _)) = containers.iter().min_by(|a, b| a.1.total_cmp(&b.1)) {
+            parents[i] = Some(p_idx);
+        }
+    }
+
+    let mut groups: Vec<(Vec<Pt>, Vec<Vec<Pt>>)> = Vec::new();
+    for i in 0..n {
+        if depths[i] % 2 == 0 {
+            let mut holes = Vec::new();
+            for j in 0..n {
+                if depths[j] % 2 == 1 && parents[j] == Some(i) {
+                    holes.push(cleaned[j].0.clone());
+                }
+            }
+            groups.push((cleaned[i].0.clone(), holes));
+        }
+    }
+    groups
+}
+
+/// True 2.5D Carve (clean perimeter-driven V-shaped ramped bevel with automatic hole exclusion):
+/// Groups nested contours via even-odd containment (so inner holes of letters like 'e', 'o', 'a'
+/// are excluded), then carves concentric V-bevel iso-contours stepping smoothly from shallow
+/// at the perimeter down to `max_depth` — without erratic jumps across the interior.
 pub fn generate_vcarve_toolpath(tp: &Toolpath, state: &ProjectState, tool: &ToolBit) -> (Vec<MoveSegment>, Vec<Vec<Pt>>, String) {
     let mut moves = Vec::new();
     let mut previews = Vec::new();
@@ -1148,7 +1223,10 @@ pub fn generate_vcarve_toolpath(tp: &Toolpath, state: &ProjectState, tool: &Tool
         tp.cut_depth_mm.max(0.2)
     };
     let z_limits = compute_z_passes(tp.start_depth_mm, max_depth, tool.pass_depth_mm, tp.maintain_exact_stepdown);
-    let v_step = (tool.pass_depth_mm * tan_half * 0.45).clamp(0.30, 1.5);
+    let v_step = (tool.pass_depth_mm * tan_half * 0.35).clamp(0.25, 1.2);
+
+    let mut closed_polys: Vec<Vec<Pt>> = Vec::new();
+    let mut open_polys: Vec<Vec<Pt>> = Vec::new();
 
     for sid in &tp.shape_ids {
         let Some(shape) = state.shapes.iter().find(|s| &s.id == sid) else {
@@ -1159,85 +1237,82 @@ pub fn generate_vcarve_toolpath(tp: &Toolpath, state: &ProjectState, tool: &Tool
                 continue;
             }
             if shape.closed && pl.len() >= 4 {
-                let ccw = ensure_ccw(&pl);
-                let max_w = max_depth * tan_half;
-                let cell = (max_w * 0.12).clamp(0.15, 0.55);
-                if let Some(sdf) = PolySDF2D::build(&ccw, cell) {
-                    // 1. Progressive V-bevel iso-contours: shallow near edge, ramping deeper inward
-                    let mut d = (v_step * 0.5).max(0.18);
-                    let mut ring_levels: Vec<(f64, Vec<Vec<Pt>>)> = Vec::new();
-                    while d <= max_w.min(sdf.max_dist - 0.05) && ring_levels.len() < 24 {
-                        let rings = sdf.extract_iso_contours(d);
-                        if rings.is_empty() {
-                            break;
-                        }
-                        let depth_at_d = (d / tan_half).min(max_depth);
-                        ring_levels.push((-(tp.start_depth_mm + depth_at_d), rings));
-                        d += v_step;
-                    }
-
-                    // 2. Variable-depth medial-axis spine: smoothly ramps down from sharp corners into full V-depth
-                    let spines_2d = sdf.extract_medial_spines(0.12);
-                    let spines_3d: Vec<Vec<(f64, f64, f64)>> = spines_2d
-                        .into_iter()
-                        .filter(|sp| sp.len() >= 2)
-                        .map(|sp| {
-                            sp.into_iter()
-                                .map(|(x, y)| {
-                                    let dist_wall = sdf.sample(x, y).max(0.0);
-                                    let z = -(tp.start_depth_mm + (dist_wall / tan_half).min(max_depth));
-                                    (x, y, z)
-                                })
-                                .collect()
-                        })
-                        .collect();
-
-                    for (_, rings) in &ring_levels {
-                        for r in rings {
-                            previews.push(r.clone());
-                        }
-                    }
-                    for sp in &spines_3d {
-                        previews.push(sp.iter().map(|&(x, y, _)| (x, y)).collect());
-                    }
-
-                    // Emit moves respecting stepdown Z-limits
-                    for &z_lim in &z_limits {
-                        for (z_ring, rings) in &ring_levels {
-                            let z_cut = z_ring.max(z_lim);
-                            for r in rings {
-                                trace_polyline_at_z(&mut moves, r, z_cut, &state.job, tool, tp, None);
-                            }
-                        }
-                        for sp in &spines_3d {
-                            let clamped: Vec<(f64, f64, f64)> = sp
-                                .iter()
-                                .map(|&(x, y, z)| (x, y, z.max(z_lim)))
-                                .collect();
-                            trace_polyline_3d(&mut moves, &clamped, &state.job, tool, tp);
-                        }
-                    }
-                }
+                closed_polys.push(pl);
             } else {
-                // Open vector: ramp down at entry and ramp up at exit for a clean 2.5D groove
-                previews.push(pl.clone());
-                let total_len = polyline_length(&pl).max(1e-6);
-                let ramp_len = (max_depth * tan_half * 1.5).min(total_len * 0.25);
-                for &z_lim in &z_limits {
-                    let mut pts_3d = Vec::with_capacity(pl.len());
-                    let mut acc = 0.0;
-                    for (i, &p) in pl.iter().enumerate() {
-                        if i > 0 {
-                            acc += dist(pl[i - 1], p);
-                        }
-                        let edge_d = acc.min((total_len - acc).max(0.0));
-                        let t = if ramp_len > 1e-4 { (edge_d / ramp_len).clamp(0.0, 1.0) } else { 1.0 };
-                        let z = -(tp.start_depth_mm + max_depth * t).min(-z_lim);
-                        pts_3d.push((p.0, p.1, z));
-                    }
-                    trace_polyline_3d(&mut moves, &pts_3d, &state.job, tool, tp);
+                open_polys.push(pl);
+            }
+        }
+    }
+
+    // 1. Closed vectors: group outer boundaries with their inner holes (e.g. 'e', 'o', 'a', 'g')
+    let groups = group_polygons_with_holes(&closed_polys);
+    for (outer, holes) in groups {
+        let max_w = max_depth * tan_half;
+        let cell = (max_w * 0.10).clamp(0.12, 0.45);
+        if let Some(sdf) = PolySDF2D::build_with_holes(&outer, &holes, cell) {
+            if sdf.max_dist < 0.05 {
+                continue;
+            }
+            // Progressive V-bevel iso-contours strictly along the perimeter (outer + hole walls),
+            // shallow at the edge and ramping smoothly deeper inward up to `max_w`
+            let mut ring_levels: Vec<(f64, Vec<Vec<Pt>>)> = Vec::new();
+            let limit_d = max_w.min(sdf.max_dist - 0.04);
+            let mut d = (v_step * 0.45).min(limit_d).max(0.10);
+            while d <= limit_d + 1e-4 && ring_levels.len() < 28 {
+                let rings = sdf.extract_iso_contours(d);
+                if rings.is_empty() {
+                    break;
+                }
+                let depth_at_d = (d / tan_half).min(max_depth);
+                ring_levels.push((-(tp.start_depth_mm + depth_at_d), rings));
+                d += v_step;
+            }
+            // Guarantee thin strokes still get a clean centered V-pass
+            if ring_levels.is_empty() {
+                let mid_d = (0.5 * sdf.max_dist).max(0.04);
+                let rings = sdf.extract_iso_contours(mid_d);
+                if !rings.is_empty() {
+                    let depth_at_d = (mid_d / tan_half).min(max_depth);
+                    ring_levels.push((-(tp.start_depth_mm + depth_at_d), rings));
                 }
             }
+
+            for (_, rings) in &ring_levels {
+                for r in rings {
+                    previews.push(r.clone());
+                }
+            }
+
+            // Emit clean ramped perimeter passes respecting stepdown Z-limits
+            for &z_lim in &z_limits {
+                for (z_ring, rings) in &ring_levels {
+                    let z_cut = z_ring.max(z_lim);
+                    for r in rings {
+                        trace_polyline_at_z(&mut moves, r, z_cut, &state.job, tool, tp, None);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Open vectors: ramp down at entry and ramp up at exit for a clean 2.5D groove
+    for pl in open_polys {
+        previews.push(pl.clone());
+        let total_len = polyline_length(&pl).max(1e-6);
+        let ramp_len = (max_depth * tan_half * 1.5).min(total_len * 0.25);
+        for &z_lim in &z_limits {
+            let mut pts_3d = Vec::with_capacity(pl.len());
+            let mut acc = 0.0;
+            for (i, &p) in pl.iter().enumerate() {
+                if i > 0 {
+                    acc += dist(pl[i - 1], p);
+                }
+                let edge_d = acc.min((total_len - acc).max(0.0));
+                let t = if ramp_len > 1e-4 { (edge_d / ramp_len).clamp(0.0, 1.0) } else { 1.0 };
+                let z = -(tp.start_depth_mm + max_depth * t).min(-z_lim);
+                pts_3d.push((p.0, p.1, z));
+            }
+            trace_polyline_3d(&mut moves, &pts_3d, &state.job, tool, tp);
         }
     }
 

@@ -67,6 +67,7 @@ pub struct CarveForgeStudio {
     scale_lock_aspect: bool,
     scale_pct_input: f64,
     m3d_drag_undo_active: bool,
+    show_startup_dialog: bool,
     // Screenshot automation
     screenshot_path: Option<PathBuf>,
     frame_count: u32,
@@ -75,7 +76,12 @@ pub struct CarveForgeStudio {
 
 impl CarveForgeStudio {
     pub fn new(initial_view: ViewMode, screenshot_path: Option<PathBuf>) -> Self {
-        let mut state = create_demo_project();
+        let is_screenshot = screenshot_path.is_some();
+        let mut state = if is_screenshot {
+            create_demo_project()
+        } else {
+            create_blank_project()
+        };
         recalculate_all_toolpaths(&mut state);
         let gcode_preview = generate_gcode(&state).primary_text().to_string();
         let mut preview3d_state = Preview3DState::default();
@@ -95,12 +101,17 @@ impl CarveForgeStudio {
             machine_ui: MachineControlUI::default(),
             pending_3d: None,
             gcode_preview,
-            status_text: "Ready — Default_Cut.svg demo loaded.".into(),
+            status_text: if is_screenshot {
+                "Ready — Default_Cut.svg demo loaded.".into()
+            } else {
+                "Welcome to CarveForge — choose Load Demo or Blank Scene.".into()
+            },
             last_clicked_shape_idx: None,
             scale_dialog_open: false,
             scale_lock_aspect: true,
             scale_pct_input: 100.0,
             m3d_drag_undo_active: false,
+            show_startup_dialog: !is_screenshot,
             screenshot_path,
             frame_count: 0,
             screenshot_requested: false,
@@ -834,61 +845,90 @@ impl CarveForgeStudio {
         ui.horizontal(|ui| {
             ui.heading(format!("Tool Library ({})", self.state.tools.len()));
             if ui.button("+ Add Tool").clicked() {
-                let n = self.state.tools.len() as i32 + 1;
+                self.push_undo();
+                let next_num = self
+                    .state
+                    .tools
+                    .iter()
+                    .map(|t| t.tool_number)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
                 self.state.tools.push(ToolBit {
                     id: new_id("tool"),
-                    name: format!("Custom Tool #{n}"),
-                    tool_number: n,
+                    name: format!("Custom Tool #{next_num}"),
+                    tool_number: next_num,
                     ..ToolBit::default()
                 });
+                self.status_text = format!("Added Custom Tool #{next_num} — available in Toolpaths.");
                 ch = true;
             }
         });
+        let can_delete = self.state.tools.len() > 1;
+        let mut del_tool_id: Option<String> = None;
         for tool in &mut self.state.tools {
-            ui.collapsing(format!("T{} — {}", tool.tool_number, tool.name), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Name:");
-                    ui.text_edit_singleline(&mut tool.name);
-                });
-                egui::Grid::new(format!("tg_{}", tool.id)).num_columns(2).show(ui, |ui| {
-                    ui.label("Kind:");
-                    egui::ComboBox::from_id_salt(format!("tk_{}", tool.id))
-                        .selected_text(&tool.kind)
-                        .show_ui(ui, |ui| {
-                            for k in ["end_mill", "ball_nose", "v_bit", "engraving", "drill"] {
-                                ch |= ui.selectable_value(&mut tool.kind, k.into(), k).changed();
-                            }
-                        });
-                    ui.end_row();
-                    ui.label("Diameter (mm):");
-                    ch |= ui.add(egui::DragValue::new(&mut tool.diameter_mm).range(0.2..=50.0).speed(0.1)).changed();
-                    ui.end_row();
-                    if tool.kind == "v_bit" || tool.kind == "engraving" {
-                        ui.label("V-Angle (°):");
-                        ch |= ui.add(egui::DragValue::new(&mut tool.v_angle_deg).range(15.0..=150.0)).changed();
+            let header = format!("T{} — {} ({:.2} mm)", tool.tool_number, tool.name, tool.diameter_mm);
+            egui::CollapsingHeader::new(header)
+                .id_salt(&tool.id)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Name:");
+                        ch |= ui.text_edit_singleline(&mut tool.name).changed();
+                        if can_delete && ui.small_button("X").clicked() {
+                            del_tool_id = Some(tool.id.clone());
+                        }
+                    });
+                    egui::Grid::new(format!("tg_{}", tool.id)).num_columns(2).show(ui, |ui| {
+                        ui.label("Kind:");
+                        egui::ComboBox::from_id_salt(format!("tk_{}", tool.id))
+                            .selected_text(&tool.kind)
+                            .show_ui(ui, |ui| {
+                                for k in ["end_mill", "ball_nose", "v_bit", "engraving", "drill"] {
+                                    ch |= ui.selectable_value(&mut tool.kind, k.into(), k).changed();
+                                }
+                            });
                         ui.end_row();
-                    }
-                    ui.label("Pass Depth:");
-                    ch |= ui.add(egui::DragValue::new(&mut tool.pass_depth_mm).range(0.1..=25.0).speed(0.1)).changed();
-                    ui.end_row();
-                    ui.label("Stepover %:");
-                    ch |= ui.add(egui::DragValue::new(&mut tool.stepover_pct).range(5.0..=95.0)).changed();
-                    ui.end_row();
-                    ui.label("Feed / Plunge:");
-                    ui.horizontal(|ui| {
-                        ch |= ui.add(egui::DragValue::new(&mut tool.feed_rate_mm_min).range(50.0..=10000.0)).changed();
-                        ch |= ui.add(egui::DragValue::new(&mut tool.plunge_rate_mm_min).range(20.0..=5000.0)).changed();
+                        ui.label("Diameter (mm):");
+                        ch |= ui.add(egui::DragValue::new(&mut tool.diameter_mm).range(0.2..=50.0).speed(0.1)).changed();
+                        ui.end_row();
+                        if tool.kind == "v_bit" || tool.kind == "engraving" {
+                            ui.label("V-Angle (°):");
+                            ch |= ui.add(egui::DragValue::new(&mut tool.v_angle_deg).range(15.0..=150.0)).changed();
+                            ui.end_row();
+                        }
+                        ui.label("Pass Depth:");
+                        ch |= ui.add(egui::DragValue::new(&mut tool.pass_depth_mm).range(0.1..=25.0).speed(0.1)).changed();
+                        ui.end_row();
+                        ui.label("Stepover %:");
+                        ch |= ui.add(egui::DragValue::new(&mut tool.stepover_pct).range(5.0..=95.0)).changed();
+                        ui.end_row();
+                        ui.label("Feed / Plunge:");
+                        ui.horizontal(|ui| {
+                            ch |= ui.add(egui::DragValue::new(&mut tool.feed_rate_mm_min).range(50.0..=10000.0)).changed();
+                            ch |= ui.add(egui::DragValue::new(&mut tool.plunge_rate_mm_min).range(20.0..=5000.0)).changed();
+                        });
+                        ui.end_row();
+                        ui.label("RPM / Flutes:");
+                        ui.horizontal(|ui| {
+                            ch |= ui.add(egui::DragValue::new(&mut tool.spindle_rpm).range(1000..=30000)).changed();
+                            ch |= ui.add(egui::DragValue::new(&mut tool.flutes).range(1..=6)).changed();
+                        });
+                        ui.end_row();
                     });
-                    ui.end_row();
-                    ui.label("RPM / Flutes:");
-                    ui.horizontal(|ui| {
-                        ch |= ui.add(egui::DragValue::new(&mut tool.spindle_rpm).range(1000..=30000)).changed();
-                        ch |= ui.add(egui::DragValue::new(&mut tool.flutes).range(1..=6)).changed();
-                    });
-                    ui.end_row();
+                    ui.label(RichText::new(format!("Chip load: {:.4} mm/tooth", tool.chip_load_mm())).small());
                 });
-                ui.label(RichText::new(format!("Chip load: {:.4} mm/tooth", tool.chip_load_mm())).small());
-            });
+        }
+        if let Some(tid) = del_tool_id {
+            self.push_undo();
+            self.state.tools.retain(|t| t.id != tid);
+            if let Some(fallback) = self.state.tools.first().map(|t| t.id.clone()) {
+                for tp in &mut self.state.toolpaths {
+                    if tp.tool_id == tid {
+                        tp.tool_id = fallback.clone();
+                    }
+                }
+            }
+            ch = true;
         }
         ch
     }
@@ -970,7 +1010,12 @@ impl CarveForgeStudio {
             ch = true;
         }
 
-        let tools_snap: Vec<(String, String)> = self.state.tools.iter().map(|t| (t.id.clone(), t.name.clone())).collect();
+        let tools_snap: Vec<(String, String)> = self
+            .state
+            .tools
+            .iter()
+            .map(|t| (t.id.clone(), format!("T{} — {} ({:.2} mm)", t.tool_number, t.name, t.diameter_mm)))
+            .collect();
         let sel_shapes = self.state.selected_shape_ids.clone();
         let sel_m3d = self.state.selected_model3d_id.clone();
 
@@ -1000,7 +1045,7 @@ impl CarveForgeStudio {
                         .find(|(id, _)| id == &tp.tool_id)
                         .map(|(_, n)| n.as_str())
                         .unwrap_or("Select Tool");
-                    egui::ComboBox::from_id_salt("tp_tool")
+                    egui::ComboBox::from_id_salt(("tp_tool", &tp.id, tools_snap.len()))
                         .selected_text(cur_tname)
                         .show_ui(ui, |ui| {
                             for (tid, tname) in &tools_snap {
@@ -1166,6 +1211,66 @@ impl CarveForgeStudio {
         }
         if deleted {
             self.recompute_all();
+        }
+    }
+
+    fn render_startup_dialog(&mut self, ctx: &Context) {
+        if !self.show_startup_dialog {
+            return;
+        }
+        let mut load_demo = false;
+        let mut start_blank = false;
+
+        Window::new("Welcome to CarveForge")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Choose how you would like to start:").strong().size(14.0));
+                ui.add_space(6.0);
+                ui.label(
+                    "Load the included Default_Cut.svg demo project with preconfigured toolpaths, \
+                     or start with an empty stock workspace.",
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized([175.0, 34.0], egui::Button::new(RichText::new("Load Demo Project").strong()))
+                        .clicked()
+                    {
+                        load_demo = true;
+                    }
+                    if ui
+                        .add_sized([175.0, 34.0], egui::Button::new(RichText::new("Start Blank Scene").strong()))
+                        .clicked()
+                    {
+                        start_blank = true;
+                    }
+                });
+                ui.add_space(4.0);
+            });
+
+        if load_demo {
+            self.state = create_demo_project();
+            self.canvas2d.needs_initial_fit = true;
+            self.canvas2d.show_toolpaths = true;
+            self.preview3d_state.show_toolpaths = true;
+            self.preview3d_state.sim_progress = 1.0;
+            self.preview3d_state.reset_view(self.state.job.width_mm as f32, self.state.job.height_mm as f32);
+            self.recompute_all();
+            self.show_startup_dialog = false;
+            self.status_text = "Loaded Default_Cut.svg demo project.".into();
+            ctx.request_repaint();
+        } else if start_blank {
+            self.state = create_blank_project();
+            self.canvas2d.needs_initial_fit = true;
+            self.preview3d_state.reset_view(self.state.job.width_mm as f32, self.state.job.height_mm as f32);
+            self.recompute_all();
+            self.show_startup_dialog = false;
+            self.status_text = "Started blank project.".into();
+            ctx.request_repaint();
         }
     }
 
@@ -1414,10 +1519,29 @@ impl CarveForgeStudio {
 
                 if ui.button(if self.preview3d_state.playing { "Pause" } else { "Play Sim" }).clicked() {
                     self.preview3d_state.playing = !self.preview3d_state.playing;
-                    if self.preview3d_state.playing && self.preview3d_state.sim_progress >= 0.99 {
-                        self.preview3d_state.sim_progress = 0.02;
+                    if self.preview3d_state.playing && self.preview3d_state.sim_progress >= 0.995 {
+                        self.preview3d_state.sim_progress = 0.001;
                     }
+                    self.preview3d_state.invalidate();
                 }
+                let cur_spd_lbl = if self.preview3d_state.sim_speed < 1.0 {
+                    format!("{}x", self.preview3d_state.sim_speed)
+                } else {
+                    format!("{:.0}x", self.preview3d_state.sim_speed)
+                };
+                egui::ComboBox::from_id_salt("sim_speed_cb")
+                    .selected_text(cur_spd_lbl)
+                    .width(62.0)
+                    .show_ui(ui, |ui| {
+                        for spd in [0.1f32, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0] {
+                            let lbl = if spd < 1.0 {
+                                format!("{spd}x")
+                            } else {
+                                format!("{spd:.0}x")
+                            };
+                            ui.selectable_value(&mut self.preview3d_state.sim_speed, spd, lbl);
+                        }
+                    });
                 if ui
                     .add(egui::Slider::new(&mut self.preview3d_state.sim_progress, 0.0..=1.0).text("Sim"))
                     .changed()
@@ -1474,13 +1598,15 @@ impl eframe::App for CarveForgeStudio {
             }
         }
 
-        // Simulation playback animation
+        // Time-based simulation playback animation with speed modifier (1.0x ~= 28s full job)
         if self.preview3d_state.playing {
-            self.preview3d_state.sim_progress = (self.preview3d_state.sim_progress + 0.015).min(1.0);
-            self.preview3d_state.invalidate();
+            let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.1);
+            let delta = dt * 0.035 * self.preview3d_state.sim_speed.clamp(0.05, 20.0);
+            self.preview3d_state.sim_progress = (self.preview3d_state.sim_progress + delta).min(1.0);
             if self.preview3d_state.sim_progress >= 1.0 {
                 self.preview3d_state.playing = false;
             }
+            self.preview3d_state.invalidate();
             ctx.request_repaint();
         }
 
@@ -1515,6 +1641,7 @@ impl eframe::App for CarveForgeStudio {
         self.render_inspector(ctx);
         self.render_import_3d_dialog(ctx);
         self.render_scale_dialog(ctx);
+        self.render_startup_dialog(ctx);
         self.machine_ui.show(ctx, &self.controller, &self.state);
 
         let mut canvas_mutated = false;

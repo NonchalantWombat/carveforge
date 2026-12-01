@@ -65,15 +65,36 @@ pub fn pack_tool_segments(
         return (Vec::new(), Vec::new(), None, total_moves);
     }
 
-    let limit = ((total_moves as f32 * sim_progress.clamp(0.0, 1.0)).round() as usize)
-        .clamp(1, total_moves);
-    let shown = &all_moves[..limit];
+    // Compute cumulative 3D travel length so playback moves the bit at a smooth, constant physical speed
+    let mut cum_lens = Vec::with_capacity(total_moves);
+    let mut total_len = 0.0f64;
+    for &(mv, _) in &all_moves {
+        let d = ((mv.x1 - mv.x0).powi(2) + (mv.y1 - mv.y0).powi(2) + (mv.z1 - mv.z0).powi(2))
+            .sqrt()
+            .max(0.05);
+        total_len += d;
+        cum_lens.push(total_len);
+    }
+    let target_len = total_len * (sim_progress.clamp(0.0, 1.0) as f64);
 
-    let mut flat = Vec::with_capacity(shown.len() * 12);
-    let mut segs = Vec::with_capacity(shown.len());
+    let mut flat = Vec::with_capacity(total_moves * 12);
+    let mut segs = Vec::with_capacity(total_moves);
     let mut tip: Option<SpindleTip> = None;
 
-    for &(mv, tp_tid) in shown {
+    let mut prev_cum = 0.0f64;
+    for (idx, &(mv, tp_tid)) in all_moves.iter().enumerate() {
+        let cur_cum = cum_lens[idx];
+        let seg_len = (cur_cum - prev_cum).max(1e-6);
+        let is_partial = cur_cum > target_len;
+        let frac = if is_partial {
+            ((target_len - prev_cum) / seg_len).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let ex = mv.x0 + (mv.x1 - mv.x0) * frac;
+        let ey = mv.y0 + (mv.y1 - mv.y0) * frac;
+        let ez = mv.z0 + (mv.z1 - mv.z0) * frac;
+
         let tid = mv.tool_id.as_deref().unwrap_or(tp_tid);
         let (kind_code, radius, half_angle, tool_num) = if let Some(tool) = tools_by_id.get(tid) {
             (
@@ -87,45 +108,48 @@ pub fn pack_tool_segments(
         };
 
         tip = Some(SpindleTip {
-            x: mv.x1 as f32,
-            y: mv.y1 as f32,
-            z: mv.z1 as f32,
+            x: ex as f32,
+            y: ey as f32,
+            z: ez as f32,
             kind_code,
             radius_mm: radius,
             half_angle_rad: half_angle,
         });
 
-        if mv.rapid || (mv.z0 > 0.2 && mv.z1 > 0.2) {
-            continue;
+        if !mv.rapid && !(mv.z0 > 0.2 && ez > 0.2) {
+            let ps = PackedSegment {
+                x0: mv.x0 as f32,
+                y0: mv.y0 as f32,
+                z0: mv.z0 as f32,
+                radius_mm: radius,
+                x1: ex as f32,
+                y1: ey as f32,
+                z1: ez as f32,
+                kind_code,
+                half_angle_rad: half_angle,
+                tool_number: tool_num,
+            };
+            flat.extend_from_slice(&[
+                ps.x0,
+                ps.y0,
+                ps.z0,
+                ps.radius_mm,
+                ps.x1,
+                ps.y1,
+                ps.z1,
+                ps.kind_code as f32,
+                ps.half_angle_rad,
+                ps.tool_number,
+                (-mv.z0.min(ez)).max(0.0) as f32,
+                0.0,
+            ]);
+            segs.push(ps);
         }
 
-        let ps = PackedSegment {
-            x0: mv.x0 as f32,
-            y0: mv.y0 as f32,
-            z0: mv.z0 as f32,
-            radius_mm: radius,
-            x1: mv.x1 as f32,
-            y1: mv.y1 as f32,
-            z1: mv.z1 as f32,
-            kind_code,
-            half_angle_rad: half_angle,
-            tool_number: tool_num,
-        };
-        flat.extend_from_slice(&[
-            ps.x0,
-            ps.y0,
-            ps.z0,
-            ps.radius_mm,
-            ps.x1,
-            ps.y1,
-            ps.z1,
-            ps.kind_code as f32,
-            ps.half_angle_rad,
-            ps.tool_number,
-            (-mv.z0.min(mv.z1)).max(0.0) as f32,
-            0.0,
-        ]);
-        segs.push(ps);
+        if is_partial {
+            break;
+        }
+        prev_cum = cur_cum;
     }
 
     (flat, segs, tip, total_moves)
