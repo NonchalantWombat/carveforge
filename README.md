@@ -23,7 +23,7 @@ It compiles into a single native executable (`carveforge.exe` on Windows) with z
 - **Tool Library**: Preconfigured and customizable bits (`end_mill`, `ball_nose`, `v_bit`, `engraving`, `drill`) with feed rate, plunge rate, pass depth, stepover, spindle RPM, tool number, and chip-load calculation.
 - **Profile**: Outside, inside, or on-line cuts; climb/conventional direction; allowance; optional last finishing pass; 2D/3D holding tabs; and ramp-in entry.
 - **Pocket**: Concentric offset and raster clearing patterns with optional profile pass.
-- **V-Carve / 2.5D Carve**: Variable-depth V-bit carving with optional flat-depth limiting.
+- **2.5D Carve**: Variable-depth V-bit carving with optional flat-depth limiting.
 - **Drill**: Standard and peck drilling with configurable peck depth, retract mode (`start` or `previous`), retract gap, and dwell.
 - **3D Roughing & 3D Finishing (`rough3d`, `finish3d`)**: Exact 3D mesh drop-cutter (`MeshDropCutter`) accelerated with a spatial XY grid and **Rayon** multi-core parallelism across triangle facets, edges, and vertices for flat end mills, ball-nose cutters, and V-bits.
 
@@ -84,42 +84,3 @@ CarveForge/
 └── tests/
     └── carveforge_tests.rs      # Integration tests (models, importers, CAM, G-code, sender, simulation)
 ```
-
----
-
-## Building & Running
-
-### Build Standalone Release Executable
-
-```bash
-cargo build --release
-```
-
-The standalone executable is output to:
-- **Windows**: `target/release/carveforge.exe`
-- **Linux / macOS**: `target/release/carveforge`
-
-### Command-Line Options
-
-```bash
-# Launch the studio (defaults to split 2D/3D view)
-./target/release/carveforge
-
-# Choose initial viewport mode
-./target/release/carveforge --view 2d
-./target/release/carveforge --view split
-./target/release/carveforge --view 3d
-
-# Render a screenshot to PNG and exit
-./target/release/carveforge --screenshot preview.png
-
-# Install a desktop shortcut pointing to the standalone executable
-./target/release/carveforge --install-shortcut
-```
-
-### Run the Test Suite
-
-```bash
-cargo test
-```
-"# carveforge" 
